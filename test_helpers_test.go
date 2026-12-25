@@ -2,9 +2,12 @@ package bcdl
 
 import (
 	"io"
-	"log/slog"
+
+	"github.com/sirupsen/logrus"
 )
 
-func testLogger() *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.Discard, nil))
+func testLogger() *logrus.Logger {
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	return logger
 }

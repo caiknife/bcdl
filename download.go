@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,12 +14,13 @@ import (
 	"sync"
 
 	"github.com/bogem/id3v2/v2"
+	"github.com/sirupsen/logrus"
 )
 
 type Downloader struct {
 	destDir  string
 	client   HTTPDoer
-	logger   *slog.Logger
+	logger   *logrus.Logger
 	poolSize int
 }
 
@@ -34,7 +34,7 @@ func WithHTTPClient(client HTTPDoer) DownloaderOption {
 	}
 }
 
-func WithLogger(logger *slog.Logger) DownloaderOption {
+func WithLogger(logger *logrus.Logger) DownloaderOption {
 	return func(d *Downloader) {
 		if logger != nil {
 			d.logger = logger
@@ -52,7 +52,7 @@ func NewDownloader(destDir string, opts ...DownloaderOption) *Downloader {
 	d := &Downloader{
 		destDir:  destDir,
 		client:   defaultHTTPClient,
-		logger:   slog.Default(),
+		logger:   defaultLogger,
 		poolSize: DefaultPoolSize,
 	}
 	for _, opt := range opts {
@@ -85,7 +85,7 @@ func (d *Downloader) Download(ctx context.Context, items []*DownloadItem) error 
 		d.client = defaultHTTPClient
 	}
 	if d.logger == nil {
-		d.logger = slog.Default()
+		d.logger = defaultLogger
 	}
 
 	plans, err := d.prepare(items)
@@ -185,10 +185,10 @@ func (d *Downloader) downloadOne(ctx context.Context, plan downloadPlan, cache *
 			return fmt.Errorf("destination is a directory: %s", plan.path)
 		}
 		if info.Size() > 0 {
-			d.logger.Warn("文件已经存在", "file", plan.item.FileName())
+			d.logger.WithField("file", plan.item.FileName()).Warn("文件已经存在")
 			return nil
 		}
-		d.logger.Warn("发现空文件，重新下载", "file", plan.item.FileName())
+		d.logger.WithField("file", plan.item.FileName()).Warn("发现空文件，重新下载")
 	case !errors.Is(err, os.ErrNotExist):
 		return fmt.Errorf("stat destination: %w", err)
 	}
@@ -204,25 +204,28 @@ func (d *Downloader) downloadOne(ctx context.Context, plan downloadPlan, cache *
 	if err := os.MkdirAll(filepath.Dir(plan.path), 0o755); err != nil {
 		return fmt.Errorf("create destination directory: %w", err)
 	}
-	d.logger.Info("开始下载文件", "file", plan.item.FileName())
+	d.logger.WithField("file", plan.item.FileName()).Info("开始下载文件")
 	tempPath, err := d.downloadToTemp(ctx, plan)
 	if err != nil {
 		return err
 	}
 	defer func() {
 		if err := os.Remove(tempPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			d.logger.Warn("删除临时文件失败", "file", tempPath, "error", err)
+			d.logger.WithFields(logrus.Fields{
+				"file":  tempPath,
+				"error": err,
+			}).Warn("删除临时文件失败")
 		}
 	}()
 
-	d.logger.Info("正在写入标签", "file", plan.item.FileName())
+	d.logger.WithField("file", plan.item.FileName()).Info("正在写入标签")
 	if err := writeTagFile(tempPath, plan.item, cover); err != nil {
 		return fmt.Errorf("write tags: %w", err)
 	}
 	if err := os.Rename(tempPath, plan.path); err != nil {
 		return fmt.Errorf("move downloaded file into place: %w", err)
 	}
-	d.logger.Info("下载完成", "file", plan.item.FileName())
+	d.logger.WithField("file", plan.item.FileName()).Info("下载完成")
 	return nil
 }
 
@@ -373,7 +376,7 @@ func WriteTag(filePath string, item *DownloadItem) error {
 	if item == nil {
 		return ErrNilDownloadItem
 	}
-	d := NewDownloader(".", WithLogger(slog.Default()))
+	d := NewDownloader(".", WithLogger(defaultLogger))
 	var cover *coverData
 	if strings.TrimSpace(item.Cover) != "" {
 		data, mimeType, err := d.fetchCover(context.Background(), strings.TrimSpace(item.Cover))

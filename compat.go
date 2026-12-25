@@ -1,9 +1,6 @@
 package bcdl
 
-import (
-	"context"
-	"log/slog"
-)
+import "context"
 
 // Album and Song are kept as aliases for callers of the original package API.
 // New code should use Release and ParseLink directly.
@@ -36,7 +33,7 @@ func (r *Release) Fetch() error {
 	if r.Type != 0 && r.Type != link.Type {
 		return ErrInvalidLinkType
 	}
-	release, err := NewSiteClient(defaultHTTPClient, slog.Default()).Fetch(context.Background(), link)
+	release, err := NewSiteClient(defaultHTTPClient, defaultLogger).Fetch(context.Background(), link)
 	if err != nil {
 		return err
 	}

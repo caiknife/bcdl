@@ -13,6 +13,7 @@ bcdl 是一个命令行 Bandcamp 音乐下载工具，支持下载单个曲目�
 - `--tmp` 下载到当前目录下的 `tmp` 子目录
 - 自动创建 `<艺人>/<专辑>/` 目录结构
 - 下载完成后写入 ID3 标签，并尽可能写入封面
+- 使用 logrus Console 文本格式输出带 ANSI 颜色的日志
 - 先写入临时文件，完成后再原子重命名，失败不会留下半截音频文件
 - 支持通过环境变量使用 HTTP、HTTPS 或 SOCKS5 代理
 
@@ -77,7 +78,7 @@ bcdl "https://shirttailstompers.bandcamp.com/track/sweets"
 bcdl --info "https://shirttailstompers.bandcamp.com/album/thats-my-kick"
 ```
 
-默认情况下，文件会保存到**执行命令时所在目录**下的 `<艺人>/<专辑>/` 中。日志和 `--info` 的输出写到标准错误（stderr），不会混入标准输出。
+默认情况下，文件会保存到**执行命令时所在目录**下的 `<艺人>/<专辑>/` 中。日志采用 logrus 的彩色文本 Console 格式，日志和 `--info` 的输出写到标准错误（stderr），不会混入标准输出。
 
 ## 命令行用法
 
@@ -423,6 +424,7 @@ if err := task.DownloadContext(context.Background()); err != nil {
 | `download.go` | 并发下载、临时文件、封面缓存和 ID3 标签写入 |
 | `download_item.go` | 曲目数据结构、目录和文件命名 |
 | `release.go` | 专辑/单曲统一的元数据模型 |
+| `logging.go` | logrus 彩色文本 Console logger 配置 |
 
 常用开发命令：
 

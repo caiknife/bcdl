@@ -5,24 +5,24 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log/slog"
 	"strings"
 
 	"github.com/PuerkitoBio/goquery"
+	"github.com/sirupsen/logrus"
 )
 
 // SiteClient fetches and parses public Bandcamp release pages.
 type SiteClient struct {
 	client HTTPDoer
-	logger *slog.Logger
+	logger *logrus.Logger
 }
 
-func NewSiteClient(client HTTPDoer, logger *slog.Logger) *SiteClient {
+func NewSiteClient(client HTTPDoer, logger *logrus.Logger) *SiteClient {
 	if client == nil {
 		client = defaultHTTPClient
 	}
 	if logger == nil {
-		logger = slog.Default()
+		logger = defaultLogger
 	}
 	return &SiteClient{client: client, logger: logger}
 }
@@ -58,7 +58,7 @@ func (c *SiteClient) Fetch(ctx context.Context, link BandcampLink) (*Release, er
 	if link.Type == TypeSong {
 		kind = "单曲"
 	}
-	c.logger.Info("正在解析"+kind, "url", link.URL)
+	c.logger.WithField("url", link.URL).Info("正在解析" + kind)
 
 	resp, err := get(ctx, c.client, link.URL)
 	if err != nil {

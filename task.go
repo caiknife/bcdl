@@ -3,10 +3,11 @@ package bcdl
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"path/filepath"
 	"strings"
+
+	"github.com/sirupsen/logrus"
 )
 
 type releaseSource interface {
@@ -27,7 +28,7 @@ type Task struct {
 	destDir    string
 	proxy      string
 	poolSize   int
-	logger     *slog.Logger
+	logger     *logrus.Logger
 	client     *http.Client
 	fetcher    releaseSource
 	downloader itemDownloader
@@ -44,7 +45,7 @@ func NewTask(link string, opts ...TaskOption) (*Task, error) {
 		Link:     link,
 		Type:     parsed.Type,
 		poolSize: DefaultPoolSize,
-		logger:   slog.Default(),
+		logger:   defaultLogger,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -139,11 +140,11 @@ func (t *Task) ensureDependencies() error {
 	return nil
 }
 
-func (t *Task) log() *slog.Logger {
+func (t *Task) log() *logrus.Logger {
 	if t.logger != nil {
 		return t.logger
 	}
-	return slog.Default()
+	return defaultLogger
 }
 
 func OptionDryRun(dryRun bool) TaskOption {
@@ -170,7 +171,7 @@ func OptionPoolSize(size int) TaskOption {
 	}
 }
 
-func OptionLogger(logger *slog.Logger) TaskOption {
+func OptionLogger(logger *logrus.Logger) TaskOption {
 	return func(t *Task) {
 		if logger != nil {
 			t.logger = logger

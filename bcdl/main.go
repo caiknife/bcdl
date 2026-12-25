@@ -5,11 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
 
+	"github.com/sirupsen/logrus"
 	"github.com/urfave/cli/v3"
 
 	"github.com/caiknife/bcdl"
@@ -26,7 +26,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) int {
 	if stderr == nil {
 		stderr = io.Discard
 	}
-	command := newCommandWithLogger(newLogger(stderr))
+	command := newCommandWithLogger(bcdl.NewConsoleLogger(stderr))
 	command.ErrWriter = stderr
 	if err := command.Run(ctx, args); err != nil {
 		_, _ = fmt.Fprintln(stderr, "bcdl:", err)
@@ -35,13 +35,9 @@ func run(ctx context.Context, args []string, stderr io.Writer) int {
 	return 0
 }
 
-func newLogger(w io.Writer) *slog.Logger {
-	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelInfo}))
-}
-
-func newCommandWithLogger(logger *slog.Logger) *cli.Command {
+func newCommandWithLogger(logger *logrus.Logger) *cli.Command {
 	if logger == nil {
-		logger = slog.Default()
+		logger = bcdl.NewConsoleLogger(os.Stderr)
 	}
 	return &cli.Command{
 		Name:      "Bandcamp 歌曲下载工具",
@@ -69,9 +65,9 @@ func newCommandWithLogger(logger *slog.Logger) *cli.Command {
 	}
 }
 
-func actionWithLogger(logger *slog.Logger) cli.ActionFunc {
+func actionWithLogger(logger *logrus.Logger) cli.ActionFunc {
 	if logger == nil {
-		logger = slog.Default()
+		logger = bcdl.NewConsoleLogger(os.Stderr)
 	}
 	return func(ctx context.Context, command *cli.Command) error {
 		links := command.Args().Slice()
