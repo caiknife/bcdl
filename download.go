@@ -1,126 +1,407 @@
 package bcdl
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"net/http"
+	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/bogem/id3v2/v2"
-	"github.com/caiknife/mp3lister/lib/types"
-	"github.com/caiknife/ncmdl/v2"
-	"github.com/duke-git/lancet/v2/fileutil"
-	"github.com/duke-git/lancet/v2/netutil"
-	"github.com/panjf2000/ants/v2"
-	"github.com/pkg/errors"
 )
 
-func AsyncDownload(songs types.Slice[*DownloadItem], destDir string) error {
-	pool, err := ants.NewPool(DefaultPoolSize)
+type Downloader struct {
+	destDir  string
+	client   HTTPDoer
+	logger   *slog.Logger
+	poolSize int
+}
+
+type DownloaderOption func(*Downloader)
+
+func WithHTTPClient(client HTTPDoer) DownloaderOption {
+	return func(d *Downloader) {
+		if client != nil {
+			d.client = client
+		}
+	}
+}
+
+func WithLogger(logger *slog.Logger) DownloaderOption {
+	return func(d *Downloader) {
+		if logger != nil {
+			d.logger = logger
+		}
+	}
+}
+
+func WithPoolSize(size int) DownloaderOption {
+	return func(d *Downloader) {
+		d.poolSize = size
+	}
+}
+
+func NewDownloader(destDir string, opts ...DownloaderOption) *Downloader {
+	d := &Downloader{
+		destDir:  destDir,
+		client:   defaultHTTPClient,
+		logger:   slog.Default(),
+		poolSize: DefaultPoolSize,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(d)
+		}
+	}
+	return d
+}
+
+type downloadPlan struct {
+	item *DownloadItem
+	link string
+	path string
+}
+
+// Download writes all items into the configured destination. Independent
+// failures are aggregated, and successful tracks are kept.
+func (d *Downloader) Download(ctx context.Context, items []*DownloadItem) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if d.poolSize <= 0 {
+		return ErrInvalidPoolSize
+	}
+	if len(items) == 0 {
+		return ErrNoTracks
+	}
+	if d.client == nil {
+		d.client = defaultHTTPClient
+	}
+	if d.logger == nil {
+		d.logger = slog.Default()
+	}
+
+	plans, err := d.prepare(items)
 	if err != nil {
-		err = errors.WithMessage(err, "ants pool init")
 		return err
 	}
-	defer pool.Release()
 
-	wg := &sync.WaitGroup{}
-	songs.ForEach(func(info *DownloadItem, i int) {
+	workers := d.poolSize
+	if workers > len(plans) {
+		workers = len(plans)
+	}
+
+	jobs := make(chan int)
+	errs := make([]error, len(plans))
+	cache := newCoverCache(d)
+	var wg sync.WaitGroup
+	for range workers {
 		wg.Add(1)
-		err := pool.Submit(func() {
+		go func() {
 			defer wg.Done()
-			err := DownloadFile(info.Link, info, destDir)
-			if err != nil {
-				err = errors.WithMessage(err, "download file")
-				ncmdl.AppLogger.Errorln(err)
-				return
+			for index := range jobs {
+				errs[index] = d.downloadOne(ctx, plans[index], cache)
 			}
-		})
-		if err != nil {
-			err = errors.WithMessage(err, "ant pool submit task")
-			ncmdl.AppLogger.Errorln(err)
+		}()
+	}
+
+dispatch:
+	for index := range plans {
+		select {
+		case <-ctx.Done():
+			break dispatch
+		case jobs <- index:
 		}
-	})
+	}
+	close(jobs)
 	wg.Wait()
+
+	allErrors := make([]error, 0, len(errs)+1)
+	for index, err := range errs {
+		if err != nil {
+			allErrors = append(allErrors, fmt.Errorf("%s: %w", plans[index].item.FileName(), err))
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		allErrors = append(allErrors, err)
+	}
+	return errors.Join(allErrors...)
+}
+
+func (d *Downloader) prepare(items []*DownloadItem) ([]downloadPlan, error) {
+	destDir := d.destDir
+	if destDir == "" {
+		destDir = "."
+	}
+	destDir, err := filepath.Abs(destDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve destination: %w", err)
+	}
+
+	plans := make([]downloadPlan, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for index, item := range items {
+		if item == nil {
+			return nil, fmt.Errorf("%w: item %d", ErrNilDownloadItem, index)
+		}
+		if strings.TrimSpace(item.Link) == "" {
+			return nil, fmt.Errorf("%w: item %d", ErrDownloadLinkIsEmpty, index)
+		}
+		link, err := validateHTTPURL(item.Link)
+		if err != nil {
+			return nil, fmt.Errorf("item %d: %w", index, err)
+		}
+
+		relative := item.SaveFileName()
+		if !filepath.IsLocal(relative) {
+			return nil, fmt.Errorf("unsafe destination path %q", relative)
+		}
+		finalPath := filepath.Join(destDir, relative)
+		key := finalPath
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(key)
+		}
+		if _, exists := seen[key]; exists {
+			return nil, fmt.Errorf("%w: %s", ErrDuplicateDestination, finalPath)
+		}
+		seen[key] = struct{}{}
+		plans = append(plans, downloadPlan{item: item, link: link, path: finalPath})
+	}
+	return plans, nil
+}
+
+func (d *Downloader) downloadOne(ctx context.Context, plan downloadPlan, cache *coverCache) error {
+	info, err := os.Stat(plan.path)
+	switch {
+	case err == nil:
+		if info.IsDir() {
+			return fmt.Errorf("destination is a directory: %s", plan.path)
+		}
+		if info.Size() > 0 {
+			d.logger.Warn("文件已经存在", "file", plan.item.FileName())
+			return nil
+		}
+		d.logger.Warn("发现空文件，重新下载", "file", plan.item.FileName())
+	case !errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("stat destination: %w", err)
+	}
+
+	var cover *coverData
+	if strings.TrimSpace(plan.item.Cover) != "" {
+		cover, err = cache.get(ctx, strings.TrimSpace(plan.item.Cover))
+		if err != nil {
+			return fmt.Errorf("fetch cover: %w", err)
+		}
+	}
+
+	if err := os.MkdirAll(filepath.Dir(plan.path), 0o755); err != nil {
+		return fmt.Errorf("create destination directory: %w", err)
+	}
+	d.logger.Info("开始下载文件", "file", plan.item.FileName())
+	tempPath, err := d.downloadToTemp(ctx, plan)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := os.Remove(tempPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			d.logger.Warn("删除临时文件失败", "file", tempPath, "error", err)
+		}
+	}()
+
+	d.logger.Info("正在写入标签", "file", plan.item.FileName())
+	if err := writeTagFile(tempPath, plan.item, cover); err != nil {
+		return fmt.Errorf("write tags: %w", err)
+	}
+	if err := os.Rename(tempPath, plan.path); err != nil {
+		return fmt.Errorf("move downloaded file into place: %w", err)
+	}
+	d.logger.Info("下载完成", "file", plan.item.FileName())
 	return nil
 }
 
-func DownloadFile(url string, item *DownloadItem, destDir string) error {
-	url = strings.TrimSpace(url)
-	if url == "" {
-		return ErrDownloadLinkIsEmpty
+func (d *Downloader) downloadToTemp(ctx context.Context, plan downloadPlan) (path string, err error) {
+	resp, err := get(ctx, d.client, plan.link)
+	if err != nil {
+		return "", err
 	}
-	path := filepath.Join(destDir, item.SavePath())
-	if !fileutil.IsExist(path) {
-		err := fileutil.CreateDir(path)
-		if err != nil {
-			err = errors.WithMessage(err, "create dir")
-			return err
+	defer func() { _ = resp.Body.Close() }()
+
+	file, err := os.CreateTemp(filepath.Dir(plan.path), ".bcdl-*.part")
+	if err != nil {
+		return "", fmt.Errorf("create temporary file: %w", err)
+	}
+	tempPath := file.Name()
+	completed := false
+	defer func() {
+		if !completed {
+			_ = file.Close()
+			_ = os.Remove(tempPath)
+		}
+	}()
+
+	written, err := io.Copy(file, resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("stream audio: %w", err)
+	}
+	if written == 0 {
+		return "", ErrEmptyResponse
+	}
+	if err := file.Chmod(0o644); err != nil {
+		return "", fmt.Errorf("set temporary file mode: %w", err)
+	}
+	if err := file.Sync(); err != nil {
+		return "", fmt.Errorf("sync temporary file: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return "", fmt.Errorf("close temporary file: %w", err)
+	}
+	completed = true
+	return tempPath, nil
+}
+
+type coverData struct {
+	data []byte
+	mime string
+}
+
+type coverEntry struct {
+	done chan struct{}
+	data *coverData
+	err  error
+}
+
+// coverCache coalesces cover downloads within a single Download call.
+type coverCache struct {
+	downloader *Downloader
+	mu         sync.Mutex
+	entries    map[string]*coverEntry
+}
+
+func newCoverCache(d *Downloader) *coverCache {
+	return &coverCache{downloader: d, entries: make(map[string]*coverEntry)}
+}
+
+func (c *coverCache) get(ctx context.Context, rawURL string) (*coverData, error) {
+	c.mu.Lock()
+	if entry, ok := c.entries[rawURL]; ok {
+		c.mu.Unlock()
+		select {
+		case <-entry.done:
+			return entry.data, entry.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
 	}
+	entry := &coverEntry{done: make(chan struct{})}
+	c.entries[rawURL] = entry
+	c.mu.Unlock()
 
-	mp3File := filepath.Join(destDir, item.SaveFileName())
-	if fileutil.IsExist(mp3File) {
-		ncmdl.AppLogger.Warnln(item.FileName(), "文件已经存在")
-		return nil
+	data, mimeType, err := c.downloader.fetchCover(ctx, rawURL)
+	if err == nil {
+		entry.data = &coverData{data: data, mime: mimeType}
 	}
+	entry.err = err
+	close(entry.done)
+	return entry.data, entry.err
+}
 
-	ncmdl.AppLogger.Infoln("开始下载文件", item.FileName())
-	err := netutil.DownloadFile(mp3File, url)
+func (d *Downloader) fetchCover(ctx context.Context, rawURL string) ([]byte, string, error) {
+	resp, err := get(ctx, d.client, rawURL)
 	if err != nil {
-		err = errors.WithMessage(err, "net download music file")
-		return err
+		return nil, "", err
 	}
+	defer func() { _ = resp.Body.Close() }()
 
-	err = WriteTag(mp3File, item)
+	data, err := readLimited(resp.Body, maxCoverBytes)
 	if err != nil {
-		err = errors.WithMessage(err, "write tag")
-		return err
+		return nil, "", fmt.Errorf("read cover: %w", err)
+	}
+	if len(data) == 0 {
+		return nil, "", ErrEmptyResponse
+	}
+	mimeType := http.DetectContentType(data)
+	if semicolon := strings.IndexByte(mimeType, ';'); semicolon >= 0 {
+		mimeType = mimeType[:semicolon]
+	}
+	if !strings.HasPrefix(mimeType, "image/") {
+		return nil, "", fmt.Errorf("%w: detected %s", ErrInvalidCover, mimeType)
+	}
+	return data, mimeType, nil
+}
+
+func writeTagFile(path string, item *DownloadItem, cover *coverData) (returnErr error) {
+	tag, err := id3v2.Open(path, id3v2.Options{Parse: true})
+	if err != nil {
+		return fmt.Errorf("open ID3 tag: %w", err)
+	}
+	defer func() {
+		if err := tag.Close(); returnErr == nil && err != nil {
+			returnErr = fmt.Errorf("close ID3 tag: %w", err)
+		}
+	}()
+
+	tag.SetDefaultEncoding(id3v2.EncodingUTF8)
+	tag.SetAlbum(item.Album)
+	tag.SetTitle(item.Title)
+	tag.SetArtist(item.AllArtistsTag())
+	if item.TrackNum > 0 {
+		tag.AddTextFrame("TRCK", id3v2.EncodingUTF8, strconv.Itoa(item.TrackNum))
+	}
+	if cover != nil {
+		tag.AddAttachedPicture(id3v2.PictureFrame{
+			Encoding:    id3v2.EncodingUTF8,
+			MimeType:    cover.mime,
+			PictureType: id3v2.PTFrontCover,
+			Description: item.Album,
+			Picture:     cover.data,
+		})
+	}
+	if err := tag.Save(); err != nil {
+		return fmt.Errorf("save ID3 tag: %w", err)
 	}
 	return nil
 }
 
 func WriteTag(filePath string, item *DownloadItem) error {
-	ncmdl.AppLogger.Infoln("正在写入标签", item.FileName())
-	open, err := id3v2.Open(filePath, id3v2.Options{Parse: true})
-	if err != nil {
-		err = errors.WithMessage(err, "id3 open file")
-		return err
+	if item == nil {
+		return ErrNilDownloadItem
 	}
-	defer open.Close()
-
-	open.SetDefaultEncoding(id3v2.EncodingUTF8)
-	open.SetAlbum(item.Album)
-	open.SetTitle(item.Title)
-	open.SetArtist(item.AllArtistsTag())
-	open.AddTextFrame("TRCK", id3v2.EncodingUTF8, fmt.Sprintf("%2d", item.TrackNum))
-
-	// 专辑封面图片
-	response, err := netutil.HttpGet(item.CoverURL())
-	if err != nil {
-		err = errors.WithMessage(err, "net http get album pic url")
-		return err
+	d := NewDownloader(".", WithLogger(slog.Default()))
+	var cover *coverData
+	if strings.TrimSpace(item.Cover) != "" {
+		data, mimeType, err := d.fetchCover(context.Background(), strings.TrimSpace(item.Cover))
+		if err != nil {
+			return fmt.Errorf("fetch cover: %w", err)
+		}
+		cover = &coverData{data: data, mime: mimeType}
 	}
-	defer response.Body.Close()
-
-	pic, err := io.ReadAll(response.Body)
-	if err != nil {
-		err = errors.WithMessage(err, "read album pic content")
-		return err
-	}
-	cover := id3v2.PictureFrame{
-		Encoding:    id3v2.EncodingUTF8,
-		MimeType:    "image/jpeg",
-		PictureType: id3v2.PTFrontCover,
-		Description: item.Album,
-		Picture:     pic,
-	}
-	open.AddAttachedPicture(cover)
-
-	err = open.Save()
-	if err != nil {
-		err = errors.WithMessage(err, "save id3")
-		return err
+	if err := writeTagFile(filePath, item, cover); err != nil {
+		return fmt.Errorf("write tags: %w", err)
 	}
 	return nil
+}
+
+// AsyncDownload is kept for compatibility with the original package API.
+func AsyncDownload(songs []*DownloadItem, destDir string) error {
+	return NewDownloader(destDir, WithPoolSize(DefaultPoolSize)).Download(context.Background(), songs)
+}
+
+// DownloadFile downloads and tags one track. It does not mutate item.
+func DownloadFile(url string, item *DownloadItem, destDir string) error {
+	if item == nil {
+		return ErrNilDownloadItem
+	}
+	cloned := *item
+	cloned.Link = url
+	return NewDownloader(destDir, WithPoolSize(1)).Download(
+		context.Background(),
+		[]*DownloadItem{&cloned},
+	)
 }

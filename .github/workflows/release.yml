@@ -1,0 +1,187 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test and vet
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run tests
+        run: go test ./...
+
+      - name: Run go vet
+        run: go vet ./...
+
+  build:
+    name: Build ${{ matrix.asset_name }}
+    needs: test
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            binary: bcdl
+            asset_name: bcdl_Linux_x86_64
+            archive_ext: tar.gz
+          - runner: ubuntu-latest
+            goos: linux
+            goarch: "386"
+            binary: bcdl
+            asset_name: bcdl_Linux_i386
+            archive_ext: tar.gz
+          - runner: ubuntu-latest
+            goos: linux
+            goarch: arm64
+            binary: bcdl
+            asset_name: bcdl_Linux_arm64
+            archive_ext: tar.gz
+          - runner: macos-latest
+            goos: darwin
+            goarch: amd64
+            binary: bcdl
+            asset_name: bcdl_Darwin_x86_64
+            archive_ext: tar.gz
+          - runner: macos-latest
+            goos: darwin
+            goarch: arm64
+            binary: bcdl
+            asset_name: bcdl_Darwin_arm64
+            archive_ext: tar.gz
+          - runner: windows-latest
+            goos: windows
+            goarch: amd64
+            binary: bcdl.exe
+            asset_name: bcdl_Windows_x86_64
+            archive_ext: zip
+          - runner: windows-latest
+            goos: windows
+            goarch: "386"
+            binary: bcdl.exe
+            asset_name: bcdl_Windows_i386
+            archive_ext: zip
+          - runner: windows-latest
+            goos: windows
+            goarch: arm64
+            binary: bcdl.exe
+            asset_name: bcdl_Windows_arm64
+            archive_ext: zip
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build binary
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          mkdir -p "dist/${{ matrix.asset_name }}"
+          go build -trimpath -ldflags="-s -w" \
+            -o "dist/${{ matrix.asset_name }}/${{ matrix.binary }}" ./bcdl
+          cp README.md "dist/${{ matrix.asset_name }}/README.md"
+
+      - name: Package archive for Unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -czf "dist/${{ matrix.asset_name }}.${{ matrix.archive_ext }}" \
+            -C "dist/${{ matrix.asset_name }}" \
+            "${{ matrix.binary }}" README.md
+
+      - name: Package archive for Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $files = @(
+            "dist/${{ matrix.asset_name }}/${{ matrix.binary }}",
+            "dist/${{ matrix.asset_name }}/README.md"
+          )
+          Compress-Archive -LiteralPath $files `
+            -DestinationPath "dist/${{ matrix.asset_name }}.${{ matrix.archive_ext }}" -Force
+
+      - name: Upload distribution package
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.asset_name }}
+          path: dist/${{ matrix.asset_name }}.${{ matrix.archive_ext }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download distribution packages
+        uses: actions/download-artifact@v8
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Generate checksums
+        working-directory: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum bcdl_*.tar.gz bcdl_*.zip > bcdl_checksums.txt
+          cat bcdl_checksums.txt
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          prerelease_args=()
+          if [[ "$TAG" == *-* ]]; then
+            prerelease_args+=(--prerelease)
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/* --clobber
+          else
+            gh release create "$TAG" release/* \
+              --title "$TAG" \
+              --generate-notes \
+              --verify-tag \
+              "${prerelease_args[@]}"
+          fi

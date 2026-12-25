@@ -1,8 +1,13 @@
-.PHONY: build test
+.PHONY: build test vet check
 
 build:
-	go mod tidy
-	go build -ldflags="-s -w" -tags=jsoniter -o ./out/bcdl ./bcdl
+	mkdir -p ./out
+	go build -ldflags="-s -w" -o ./out/bcdl ./bcdl
 
 test:
 	go test ./...
+
+vet:
+	go vet ./...
+
+check: test vet

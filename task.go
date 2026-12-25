@@ -1,20 +1,21 @@
 package bcdl
 
 import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net/http"
 	"path/filepath"
 	"strings"
-
-	"github.com/caiknife/ncmdl/v2"
-	"github.com/pkg/errors"
-	"github.com/samber/lo"
 )
 
-type LinkType int
+type releaseSource interface {
+	Fetch(context.Context, BandcampLink) (*Release, error)
+}
 
-const (
-	TypeSong LinkType = iota + 1
-	TypeAlbum
-)
+type itemDownloader interface {
+	Download(context.Context, []*DownloadItem) error
+}
 
 type Task struct {
 	Link string   `json:"link"`
@@ -23,99 +24,127 @@ type Task struct {
 	Tmp    bool `json:"tmp"`
 	DryRun bool `json:"dry_run"`
 
-	destDir string
-	proxy   string
-}
-
-func NewTask(link string, opts ...TaskOption) (*Task, error) {
-	var linkType LinkType
-	switch {
-	case IsSongLink(link):
-		linkType = TypeSong
-	case IsAlbumLink(link):
-		linkType = TypeAlbum
-	default:
-		return nil, ErrInvalidBandCampLink
-	}
-	t := &Task{
-		Link: link,
-		Type: linkType,
-	}
-	for _, opt := range opts {
-		opt(t)
-	}
-
-	t.destDir = ncmdl.Path(lo.Ternary[string](t.Tmp, filepath.Join(".", "tmp"), "."))
-	return t, nil
-}
-
-func (t *Task) Download() error {
-	switch t.Type {
-	case TypeSong:
-		return t.downloadSong()
-	case TypeAlbum:
-		return t.downloadAlbum()
-	default:
-		return ErrInvalidLinkType
-	}
-}
-
-func (t *Task) downloadSong() error {
-	s := NewSong(t.Link)
-	if t.proxy != "" {
-		err := s.c.SetProxy(t.proxy)
-		if err != nil {
-			err = errors.WithMessage(err, "set proxy")
-			return err
-		}
-	}
-	err := s.Fetch()
-	if err != nil {
-		err = errors.WithMessage(err, "fetch song")
-		return err
-	}
-	if t.DryRun {
-		ncmdl.AppLogger.Infoln(s.Info())
-		return nil
-	}
-
-	err = AsyncDownload(s.DownloadItems, t.destDir)
-	if err != nil {
-		err = errors.WithMessage(err, "download song")
-		return err
-	}
-
-	return nil
-}
-
-func (t *Task) downloadAlbum() error {
-	a := NewAlbum(t.Link)
-	if t.proxy != "" {
-		err := a.c.SetProxy(t.proxy)
-		if err != nil {
-			err = errors.WithMessage(err, "set proxy")
-			return err
-		}
-	}
-	err := a.Fetch()
-	if err != nil {
-		err = errors.WithMessage(err, "fetch album")
-		return err
-	}
-	if t.DryRun {
-		ncmdl.AppLogger.Infoln(a.Info())
-		return nil
-	}
-
-	err = AsyncDownload(a.DownloadItems, t.destDir)
-	if err != nil {
-		err = errors.WithMessage(err, "download album")
-		return err
-	}
-	return nil
+	destDir    string
+	proxy      string
+	poolSize   int
+	logger     *slog.Logger
+	client     *http.Client
+	fetcher    releaseSource
+	downloader itemDownloader
 }
 
 type TaskOption func(*Task)
+
+func NewTask(link string, opts ...TaskOption) (*Task, error) {
+	parsed, err := ParseLink(link)
+	if err != nil {
+		return nil, err
+	}
+	task := &Task{
+		Link:     link,
+		Type:     parsed.Type,
+		poolSize: DefaultPoolSize,
+		logger:   slog.Default(),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(task)
+		}
+	}
+	if task.poolSize <= 0 {
+		return nil, ErrInvalidPoolSize
+	}
+
+	dir := "."
+	if task.Tmp {
+		dir = filepath.Join(".", "tmp")
+	}
+	task.destDir, err = filepath.Abs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve destination: %w", err)
+	}
+	return task, nil
+}
+
+func (t *Task) Download() error {
+	return t.DownloadContext(context.Background())
+}
+
+func (t *Task) DownloadContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	link, err := t.resolveLink()
+	if err != nil {
+		return err
+	}
+	if err := t.ensureDependencies(); err != nil {
+		return err
+	}
+	if t.client != nil {
+		defer t.client.CloseIdleConnections()
+	}
+
+	release, err := t.fetcher.Fetch(ctx, link)
+	if err != nil {
+		return fmt.Errorf("fetch release: %w", err)
+	}
+	if release == nil {
+		return fmt.Errorf("%w: fetch returned no release", ErrIncompleteMetadata)
+	}
+	if t.DryRun {
+		t.log().Info(release.Info())
+		return nil
+	}
+	if err := t.downloader.Download(ctx, release.DownloadItems); err != nil {
+		return fmt.Errorf("download music: %w", err)
+	}
+	return nil
+}
+
+func (t *Task) resolveLink() (BandcampLink, error) {
+	link, err := ParseLink(t.Link)
+	if err != nil {
+		return BandcampLink{}, err
+	}
+	if t.Type != TypeSong && t.Type != TypeAlbum {
+		return BandcampLink{}, ErrInvalidLinkType
+	}
+	if link.Type != t.Type {
+		return BandcampLink{}, ErrInvalidLinkType
+	}
+	return link, nil
+}
+
+func (t *Task) ensureDependencies() error {
+	if t.fetcher != nil && t.downloader != nil {
+		return nil
+	}
+	client, err := newHTTPClient(t.proxy)
+	if err != nil {
+		return err
+	}
+	t.client = client
+	if t.fetcher == nil {
+		t.fetcher = NewSiteClient(client, t.log())
+	}
+	if t.downloader == nil {
+		t.downloader = NewDownloader(
+			t.destDir,
+			WithHTTPClient(client),
+			WithPoolSize(t.poolSize),
+			WithLogger(t.log()),
+		)
+	}
+	return nil
+}
+
+func (t *Task) log() *slog.Logger {
+	if t.logger != nil {
+		return t.logger
+	}
+	return slog.Default()
+}
 
 func OptionDryRun(dryRun bool) TaskOption {
 	return func(t *Task) {
@@ -134,3 +163,22 @@ func OptionProxy(proxy string) TaskOption {
 		t.proxy = strings.TrimSpace(proxy)
 	}
 }
+
+func OptionPoolSize(size int) TaskOption {
+	return func(t *Task) {
+		t.poolSize = size
+	}
+}
+
+func OptionLogger(logger *slog.Logger) TaskOption {
+	return func(t *Task) {
+		if logger != nil {
+			t.logger = logger
+		}
+	}
+}
+
+var (
+	_ releaseSource  = (*SiteClient)(nil)
+	_ itemDownloader = (*Downloader)(nil)
+)
